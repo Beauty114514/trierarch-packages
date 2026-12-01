@@ -2,12 +2,27 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use std::fs::{self, File};
-use std::io::BufReader;
+use std::io::{BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ROOTFS_DIRECTORY: &str = "rootfs";
+
+/// Approximate progress for a one-pass `.tar.xz` import.
+///
+/// `read_bytes` is the compressed input consumed so far, not the uncompressed
+/// size of the rootfs. The archive does not expose the latter without parsing
+/// the xz index, so callers should label this as archive progress rather than
+/// claiming an exact extraction percentage.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ImportProgress {
+    pub read_bytes: u64,
+    pub total_bytes: u64,
+    pub written_bytes: u64,
+}
 
 /// Imports an xz-compressed tar archive as `files/rootfs/<name>`.
 ///
@@ -15,6 +30,19 @@ const ROOTFS_DIRECTORY: &str = "rootfs";
 /// already exists. Archives may contain either a rootfs directly or exactly one
 /// wrapper directory around the rootfs.
 pub fn import_xz_tar(archive_path: &Path, files_directory: &Path, name: &str) -> Result<PathBuf> {
+    import_xz_tar_with_progress(archive_path, files_directory, name, |_| {})
+}
+
+/// Imports a `.tar.xz` rootfs and reports approximate, phase-like progress.
+pub fn import_xz_tar_with_progress<F>(
+    archive_path: &Path,
+    files_directory: &Path,
+    name: &str,
+    mut progress: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(ImportProgress),
+{
     validate_name(name)?;
     ensure!(
         archive_path.is_file(),
@@ -40,8 +68,22 @@ pub fn import_xz_tar(archive_path: &Path, files_directory: &Path, name: &str) ->
         "rootfs name already exists: {name}; choose a different --name"
     );
 
+    let total_bytes = fs::metadata(archive_path)
+        .with_context(|| format!("read archive metadata {}", archive_path.display()))?
+        .len();
+    progress(ImportProgress {
+        total_bytes,
+        ..ImportProgress::default()
+    });
+
     let staging = rootfs_directory.join(format!(".{name}.import-{}", unique_suffix()));
-    let result = import_into_staging(archive_path, &staging, &destination);
+    let result = import_into_staging(
+        archive_path,
+        &staging,
+        &destination,
+        total_bytes,
+        &mut progress,
+    );
     if result.is_err() {
         make_tree_writable(&staging);
         let _ = fs::remove_dir_all(&staging);
@@ -73,10 +115,19 @@ pub fn remove_imported(files_directory: &Path, name: &str) -> Result<PathBuf> {
     Ok(destination)
 }
 
-fn import_into_staging(archive_path: &Path, staging: &Path, destination: &Path) -> Result<()> {
+fn import_into_staging<F>(
+    archive_path: &Path,
+    staging: &Path,
+    destination: &Path,
+    total_bytes: u64,
+    progress: &mut F,
+) -> Result<()>
+where
+    F: FnMut(ImportProgress),
+{
     let payload = staging.join("payload");
     fs::create_dir_all(&payload).context("create rootfs import staging directory")?;
-    let directory_modes = extract_xz_tar(archive_path, &payload)?;
+    let directory_modes = extract_xz_tar(archive_path, &payload, total_bytes, progress)?;
 
     let rootfs = select_rootfs(&payload)?;
     setup_proot_compatibility(&rootfs)?;
@@ -93,13 +144,23 @@ fn import_into_staging(archive_path: &Path, staging: &Path, destination: &Path) 
     Ok(())
 }
 
-fn extract_xz_tar(archive_file: &Path, destination: &Path) -> Result<Vec<(PathBuf, u32)>> {
+fn extract_xz_tar<F>(
+    archive_file: &Path,
+    destination: &Path,
+    total_bytes: u64,
+    progress: &mut F,
+) -> Result<Vec<(PathBuf, u32)>>
+where
+    F: FnMut(ImportProgress),
+{
     let mut directory_modes = Vec::new();
+    let read_bytes = Arc::new(AtomicU64::new(0));
+    let mut written_bytes = 0u64;
     // Extract in one pass. Directories are created writable so later archive
     // entries can populate them; their final modes are restored after all files
     // have been written. The previous implementation decompressed the whole
     // archive twice only to collect those modes first.
-    with_xz_archive(archive_file, |archive| {
+    with_xz_archive(archive_file, read_bytes.clone(), |archive, read_bytes| {
         for entry in archive.entries().context("read rootfs archive")? {
             let mut entry = entry.context("read rootfs archive entry")?;
             let Some(path) =
@@ -108,6 +169,7 @@ fn extract_xz_tar(archive_file: &Path, destination: &Path) -> Result<Vec<(PathBu
                 continue;
             };
             let target = destination.join(&path);
+            let entry_size = entry.header().size().unwrap_or(0);
             if entry.header().entry_type().is_dir() {
                 fs::create_dir_all(&target)
                     .with_context(|| format!("create extracted directory {}", target.display()))?;
@@ -115,26 +177,43 @@ fn extract_xz_tar(archive_file: &Path, destination: &Path) -> Result<Vec<(PathBu
                     target,
                     entry.header().mode().context("read directory mode")?,
                 ));
-                continue;
+            } else {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).with_context(|| {
+                        format!("create extracted directory {}", parent.display())
+                    })?;
+                }
+                if entry.header().entry_type().is_hard_link() {
+                    copy_hard_link_as_file(&entry, destination, &path)?;
+                } else {
+                    ensure!(
+                        entry.unpack_in(destination).with_context(|| {
+                            format!("extract rootfs archive entry {}", path.display())
+                        })?,
+                        "rootfs archive entry escapes its destination"
+                    );
+                }
+                written_bytes = written_bytes.saturating_add(entry_size);
             }
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("create extracted directory {}", parent.display()))?;
-            }
-            if entry.header().entry_type().is_hard_link() {
-                copy_hard_link_as_file(&entry, destination, &path)?;
-                continue;
-            }
-            ensure!(
-                entry
-                    .unpack_in(destination)
-                    .with_context(|| format!("extract rootfs archive entry {}", path.display()))?,
-                "rootfs archive entry escapes its destination"
-            );
+            progress(ImportProgress {
+                read_bytes: read_bytes.load(Ordering::Relaxed),
+                total_bytes,
+                written_bytes,
+            });
         }
         Ok(())
     })?;
 
+    for (directory, mode) in &directory_modes {
+        fs::set_permissions(directory, fs::Permissions::from_mode(*mode)).with_context(|| {
+            format!("restore directory permissions for {}", directory.display())
+        })?;
+    }
+    progress(ImportProgress {
+        read_bytes: read_bytes.load(Ordering::Relaxed),
+        total_bytes,
+        written_bytes,
+    });
     Ok(directory_modes)
 }
 
@@ -209,11 +288,33 @@ fn make_tree_writable(root: &Path) {
 
 fn with_xz_archive<T>(
     archive_path: &Path,
-    action: impl FnOnce(&mut tar::Archive<xz2::read::XzDecoder<BufReader<File>>>) -> Result<T>,
+    read_bytes: Arc<AtomicU64>,
+    action: impl FnOnce(
+        &mut tar::Archive<xz2::read::XzDecoder<BufReader<CountingReader<File>>>>,
+        Arc<AtomicU64>,
+    ) -> Result<T>,
 ) -> Result<T> {
     let archive_file = File::open(archive_path).context("open rootfs archive")?;
-    let decoder = xz2::read::XzDecoder::new(BufReader::new(archive_file));
-    action(&mut tar::Archive::new(decoder))
+    let reader = CountingReader {
+        inner: archive_file,
+        bytes: read_bytes.clone(),
+    };
+    let decoder = xz2::read::XzDecoder::new(BufReader::new(reader));
+    let mut archive = tar::Archive::new(decoder);
+    action(&mut archive, read_bytes)
+}
+
+struct CountingReader<R> {
+    inner: R,
+    bytes: Arc<AtomicU64>,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        self.bytes.fetch_add(read as u64, Ordering::Relaxed);
+        Ok(read)
+    }
 }
 
 fn safe_archive_relative(path: &Path) -> Result<Option<PathBuf>> {
@@ -376,8 +477,15 @@ mod tests {
         archive.flush().unwrap();
         drop(archive);
 
-        let imported = import_xz_tar(&archive_path, &files, "arch").unwrap();
+        let mut progress = Vec::new();
+        let imported = import_xz_tar_with_progress(&archive_path, &files, "arch", |event| {
+            progress.push(event)
+        })
+        .unwrap();
         assert!(imported.join("locked/child").is_file());
+        assert!(progress.iter().any(|event| event.total_bytes > 0));
+        assert!(progress.iter().any(|event| event.read_bytes > 0));
+        assert!(progress.iter().any(|event| event.written_bytes > 0));
         let mode = fs::metadata(imported.join("locked"))
             .unwrap()
             .permissions()

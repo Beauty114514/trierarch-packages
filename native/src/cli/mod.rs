@@ -1,9 +1,10 @@
 use anyhow::{bail, ensure, Context, Result};
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 mod runtime_client;
 
@@ -57,11 +58,7 @@ pub fn run(arguments: Vec<std::ffi::OsString>) -> Result<()> {
         [command, archive, name_flag, name]
             if command == "--import" && name_flag == "--name" =>
         {
-            print_response(runtime_client::request(
-                &files_directory,
-                "documents.import",
-                &[archive, name],
-            )?)
+            import_rootfs(&files_directory, archive, name)
         }
         [command, name] if command == "--remove" => remove_proot(&files_directory, name),
         _ => {
@@ -184,6 +181,128 @@ fn validate_profile_id(id: &str) -> Result<()> {
         "profile id must use lowercase English letters, digits, '-' and start with a letter"
     );
     Ok(())
+}
+
+fn import_rootfs(files_directory: &Path, archive: &str, name: &str) -> Result<()> {
+    let terminal = io::stderr().is_terminal();
+    let mut last_draw = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+    let mut last_percent = u64::MAX;
+    let mut last_progress: Option<crate::rootfs::ImportProgress> = None;
+    let mut said_started = false;
+    let started = Instant::now();
+    let columns = terminal_columns();
+
+    let result = crate::rootfs::import_xz_tar_with_progress(
+        Path::new(archive),
+        files_directory,
+        name,
+        |progress| {
+            last_progress = Some(progress);
+            if !terminal {
+                return;
+            }
+            if !said_started {
+                eprintln!("Importing PRoot environment '{name}'...");
+                said_started = true;
+            }
+            let percent = if progress.total_bytes == 0 {
+                0
+            } else {
+                (progress.read_bytes.saturating_mul(100) / progress.total_bytes).min(100)
+            };
+            if percent == last_percent && last_draw.elapsed() < Duration::from_millis(100) {
+                return;
+            }
+            if last_draw.elapsed() < Duration::from_millis(100) && percent < 100 {
+                return;
+            }
+            last_draw = Instant::now();
+            last_percent = percent;
+            let bar_width = if columns >= 70 { 20 } else { 10 };
+            let filled = ((percent as usize).saturating_mul(bar_width) / 100).min(bar_width);
+            let bar = format!(
+                "{}{}",
+                "#".repeat(filled),
+                "-".repeat(bar_width - filled)
+            );
+            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+            let speed = progress.read_bytes as f64 / elapsed;
+            let eta = if speed > 0.0 {
+                ((progress.total_bytes.saturating_sub(progress.read_bytes)) as f64 / speed) as u64
+            } else {
+                0
+            };
+            let mut line = format!(
+                "\r[{}] {:>3}%  {}/{}",
+                bar,
+                percent,
+                format_bytes_short(progress.read_bytes),
+                format_bytes_short(progress.total_bytes),
+            );
+            if columns >= 70 {
+                line.push_str(&format!(
+                    "  {}/s  ETA {}",
+                    format_bytes_short(speed as u64),
+                    format_duration(eta)
+                ));
+            }
+            eprint!("{line}");
+            let _ = io::stderr().flush();
+        },
+    );
+    if terminal && said_started {
+        if let Some(progress) = last_progress {
+            let bar_width = if columns >= 70 { 20 } else { 10 };
+            eprintln!(
+                "\r[{}] 100%  {}/{}",
+                "#".repeat(bar_width),
+                format_bytes_short(progress.read_bytes),
+                format_bytes_short(progress.total_bytes),
+            );
+        }
+        eprintln!();
+    }
+    let path = result?;
+    println!("Imported PRoot environment: {}", path.display());
+    Ok(())
+}
+
+fn terminal_columns() -> usize {
+    let mut size = unsafe { std::mem::zeroed::<libc::winsize>() };
+    let result = unsafe { libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut size) };
+    if result == 0 && size.ws_col > 0 {
+        size.ws_col as usize
+    } else {
+        80
+    }
+}
+
+fn format_bytes_short(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let value = bytes as f64;
+    if value >= GIB {
+        format!("{:.1}G", value / GIB)
+    } else if value >= MIB {
+        format!("{:.0}M", value / MIB)
+    } else if value >= KIB {
+        format!("{:.0}K", value / KIB)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+fn format_duration(seconds: u64) -> String {
+    if seconds >= 3600 {
+        format!("{}h{}m", seconds / 3600, (seconds % 3600) / 60)
+    } else if seconds >= 60 {
+        format!("{}m{}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}s")
+    }
 }
 
 fn remove_proot(files_directory: &Path, name: &str) -> Result<()> {
