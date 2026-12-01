@@ -95,9 +95,13 @@ fn import_into_staging(archive_path: &Path, staging: &Path, destination: &Path) 
 
 fn extract_xz_tar(archive_file: &Path, destination: &Path) -> Result<Vec<(PathBuf, u32)>> {
     let mut directory_modes = Vec::new();
+    // Extract in one pass. Directories are created writable so later archive
+    // entries can populate them; their final modes are restored after all files
+    // have been written. The previous implementation decompressed the whole
+    // archive twice only to collect those modes first.
     with_xz_archive(archive_file, |archive| {
         for entry in archive.entries().context("read rootfs archive")? {
-            let entry = entry.context("read rootfs archive entry")?;
+            let mut entry = entry.context("read rootfs archive entry")?;
             let Some(path) =
                 safe_archive_relative(&entry.path().context("read rootfs archive entry path")?)?
             else {
@@ -111,24 +115,11 @@ fn extract_xz_tar(archive_file: &Path, destination: &Path) -> Result<Vec<(PathBu
                     target,
                     entry.header().mode().context("read directory mode")?,
                 ));
-            } else if let Some(parent) = target.parent() {
+                continue;
+            }
+            if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)
                     .with_context(|| format!("create extracted directory {}", parent.display()))?;
-            }
-        }
-        Ok(())
-    })?;
-
-    with_xz_archive(archive_file, |archive| {
-        for entry in archive.entries().context("read rootfs archive")? {
-            let mut entry = entry.context("read rootfs archive entry")?;
-            let Some(path) =
-                safe_archive_relative(&entry.path().context("read rootfs archive entry path")?)?
-            else {
-                continue;
-            };
-            if entry.header().entry_type().is_dir() {
-                continue;
             }
             if entry.header().entry_type().is_hard_link() {
                 copy_hard_link_as_file(&entry, destination, &path)?;
@@ -336,4 +327,65 @@ fn unique_suffix() -> u128 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tar::{Builder, EntryType, Header};
+    use xz2::write::XzEncoder;
+
+    fn append_file(builder: &mut Builder<XzEncoder<File>>, path: &str, data: &[u8], mode: u32) {
+        let mut header = Header::new_gnu();
+        header.set_path(path).unwrap();
+        header.set_entry_type(EntryType::Regular);
+        header.set_mode(mode);
+        header.set_size(data.len() as u64);
+        header.set_cksum();
+        builder.append(&header, data).unwrap();
+    }
+
+    fn append_dir(builder: &mut Builder<XzEncoder<File>>, path: &str, mode: u32) {
+        let mut header = Header::new_gnu();
+        header.set_path(path).unwrap();
+        header.set_entry_type(EntryType::Directory);
+        header.set_mode(mode);
+        header.set_size(0);
+        header.set_cksum();
+        builder.append(&header, std::io::empty()).unwrap();
+    }
+
+    #[test]
+    fn imports_a_read_only_directory_in_one_pass() {
+        let base = std::env::temp_dir().join(format!("trierarch-rootfs-test-{}", unique_suffix()));
+        let files = base.join("files");
+        fs::create_dir_all(&files).unwrap();
+        let archive_path = base.join("rootfs.tar.xz");
+        let archive = File::create(&archive_path).unwrap();
+        let encoder = XzEncoder::new(archive, 3);
+        let mut builder = Builder::new(encoder);
+
+        append_dir(&mut builder, "root", 0o755);
+        append_file(&mut builder, "root/bin/sh", b"", 0o755);
+        append_file(&mut builder, "root/etc/os-release", b"ID=test\n", 0o644);
+        append_dir(&mut builder, "root/locked", 0o555);
+        append_file(&mut builder, "root/locked/child", b"ok\n", 0o644);
+        let encoder = builder.into_inner().unwrap();
+        let mut archive = encoder.finish().unwrap();
+        archive.flush().unwrap();
+        drop(archive);
+
+        let imported = import_xz_tar(&archive_path, &files, "arch").unwrap();
+        assert!(imported.join("locked/child").is_file());
+        let mode = fs::metadata(imported.join("locked"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o555);
+
+        make_tree_writable(&files);
+        fs::remove_dir_all(&base).unwrap();
+    }
 }
