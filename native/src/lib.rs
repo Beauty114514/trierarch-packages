@@ -13,6 +13,7 @@ mod pty;
 pub mod cli;
 pub mod rootfs;
 mod session;
+pub mod setup;
 mod wayland_ime_provider;
 mod virgl;
 
