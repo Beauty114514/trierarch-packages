@@ -24,43 +24,49 @@ pub fn run(arguments: Vec<std::ffi::OsString>) -> Result<()> {
         .collect::<Result<_>>()?;
 
     match arguments.as_slice() {
-        [command] if command == "--help" => print_usage(),
-        [command] if command == "--list" => list_profiles(&files_directory),
-        [command] if command == "--status" => {
+        [command] if command == "--help" || command == "help" => print_usage(),
+        [command] if command == "list" => list_profiles(&files_directory),
+        [command] if command == "status" => {
             print_response(runtime_client::request(&files_directory, "status", &[])?)
         }
-        [command, id] if command == "--status" => {
+        [command, id] if command == "status" => {
             validate_profile_id(id)?;
             print_response(runtime_client::request(&files_directory, "status", &[id])?)
         }
-        [command, id] if command == "--logs" => {
+        [command, id] if command == "logs" => {
             validate_profile_id(id)?;
             print_response(runtime_client::request(&files_directory, "logs.tail", &[id, "200"])?)
         }
-        [command, id] if command == "--create" => create_profile(&files_directory, id),
-        [command, id] if command == "--config" => edit_profile(&files_directory, id),
-        [command, id] if command == "--delete" => delete_profile(&files_directory, id),
-        [command, id] if command == "--run" => {
+        [command, id] if command == "create" => create_profile(&files_directory, id),
+        [command, id] if command == "config" => edit_profile(&files_directory, id),
+        [command, id] if command == "delete" => delete_profile(&files_directory, id),
+        [command, id] if command == "run" => {
             validate_profile_id(id)?;
             print_response(runtime_client::request(&files_directory, "run", &[id])?)
         }
-        [command, id] if command == "--open" => {
+        [command, id] if command == "open" => {
             validate_profile_id(id)?;
             print_response(runtime_client::request(&files_directory, "open", &[id])?)
         }
-        [command] if command == "--stop" => {
+        [command] if command == "stop" => {
             print_response(runtime_client::request(&files_directory, "stop", &[])?)
         }
-        [command, id] if command == "--stop" => {
+        [command, id] if command == "stop" => {
             validate_profile_id(id)?;
             print_response(runtime_client::request(&files_directory, "stop", &[id])?)
         }
         [command, archive, name_flag, name]
-            if command == "--import" && name_flag == "--name" =>
+            if command == "import" && name_flag == "--name" =>
         {
             import_rootfs(&files_directory, archive, name)
         }
-        [command, name] if command == "--remove" => remove_proot(&files_directory, name),
+        [command, name] if command == "remove" => remove_proot(&files_directory, name),
+        [command, ..] if command.starts_with("--") => {
+            print_usage()?;
+            bail!(
+                "'{command}' is no longer supported; commands are now subcommands, e.g. 'trierarch run ID'"
+            )
+        }
         _ => {
             print_usage()?;
             bail!("invalid arguments")
@@ -83,7 +89,7 @@ fn print_response(response: Response) -> Result<()> {
 
 fn print_usage() -> Result<()> {
     println!(
-        "usage:\n  trierarch --list\n  trierarch --status [ID]\n  trierarch --logs ID\n  trierarch --create ID\n  trierarch --config ID\n  trierarch --delete ID\n  trierarch --run ID\n  trierarch --open ID\n  trierarch --stop [ID]\n  trierarch --import ARCHIVE.tar.xz --name NAME\n  trierarch --remove NAME"
+        "usage:\n  trierarch list\n  trierarch status [ID]\n  trierarch logs ID\n  trierarch create ID\n  trierarch config ID\n  trierarch delete ID\n  trierarch run ID\n  trierarch open ID\n  trierarch stop [ID]\n  trierarch import ARCHIVE.tar.xz --name NAME\n  trierarch remove NAME"
     );
     Ok(())
 }
@@ -102,7 +108,7 @@ fn create_profile(files_directory: &Path, id: &str) -> Result<()> {
     validate_profile_id(id)?;
     let response = runtime_client::request(files_directory, "documents.create", &[id])?;
     println!("{}", response.message);
-    println!("Edit it with: trierarch --config {id}");
+    println!("Edit it with: trierarch config {id}");
     Ok(())
 }
 
