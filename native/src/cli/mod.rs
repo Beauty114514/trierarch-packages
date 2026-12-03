@@ -25,6 +25,10 @@ pub fn run(arguments: Vec<std::ffi::OsString>) -> Result<()> {
 
     match arguments.as_slice() {
         [command] if command == "--help" || command == "help" => print_usage(),
+        [command] if command == "setup" => setup_rootfs(&files_directory, "proot"),
+        [command, flag, runtime] if command == "setup" && flag == "--runtime" => {
+            setup_rootfs(&files_directory, runtime)
+        }
         [command] if command == "list" => list_profiles(&files_directory),
         [command] if command == "status" => {
             print_response(runtime_client::request(&files_directory, "status", &[])?)
@@ -89,7 +93,7 @@ fn print_response(response: Response) -> Result<()> {
 
 fn print_usage() -> Result<()> {
     println!(
-        "usage:\n  trierarch list\n  trierarch status [ID]\n  trierarch logs ID\n  trierarch create ID\n  trierarch config ID\n  trierarch delete ID\n  trierarch run ID\n  trierarch open ID\n  trierarch stop [ID]\n  trierarch import ARCHIVE.tar.xz --name NAME\n  trierarch remove NAME"
+        "usage:\n  trierarch setup [--runtime proot|chroot|droidspaces]\n  trierarch list\n  trierarch status [ID]\n  trierarch logs ID\n  trierarch create ID\n  trierarch config ID\n  trierarch delete ID\n  trierarch run ID\n  trierarch open ID\n  trierarch stop [ID]\n  trierarch import ARCHIVE.tar.xz --name NAME\n  trierarch remove NAME"
     );
     Ok(())
 }
@@ -186,6 +190,99 @@ fn validate_profile_id(id: &str) -> Result<()> {
         valid,
         "profile id must use lowercase English letters, digits, '-' and start with a letter"
     );
+    Ok(())
+}
+
+fn require_root_for_setup() -> Result<()> {
+    let check = Command::new("su")
+        .args(["-c", "id -u"])
+        .output()
+        .context("check root access with su")?;
+    ensure!(
+        check.status.success() && check.stdout.starts_with(b"0"),
+        "chroot setup requires root; run it on a rooted device or use --runtime proot"
+    );
+    Ok(())
+}
+
+fn setup_progress(phase: &mut String, last_percent: &mut u64, event: crate::setup::SetupProgress) {
+    let (label, done, total) = match event {
+        crate::setup::SetupProgress::Download(progress) => {
+            ("Downloading", progress.downloaded, progress.total)
+        }
+        crate::setup::SetupProgress::Import(progress) => {
+            ("Extracting", progress.read_bytes, progress.total_bytes)
+        }
+    };
+    if phase != label {
+        if !phase.is_empty() {
+            eprintln!();
+        }
+        *phase = label.to_string();
+        eprintln!("{label}...");
+    }
+    if !io::stderr().is_terminal() {
+        return;
+    }
+    let percent = if total == 0 {
+        0
+    } else {
+        (done.saturating_mul(100) / total).min(100)
+    };
+    if percent == *last_percent {
+        return;
+    }
+    *last_percent = percent;
+    let filled = (percent / 10) as usize;
+    eprint!(
+        "\r  [{}{}] {:>3}%  {}/{}",
+        "#".repeat(filled.min(10)),
+        "-".repeat(10 - filled.min(10)),
+        percent,
+        format_bytes_short(done),
+        format_bytes_short(total),
+    );
+    let _ = io::stderr().flush();
+}
+
+fn setup_rootfs(files_directory: &Path, runtime: &str) -> Result<()> {
+    if runtime == "chroot" || runtime == "droidspaces" {
+        require_root_for_setup()?;
+    } else {
+        ensure!(
+            runtime == "proot",
+            "runtime '{runtime}' is not implemented yet; available: proot, chroot, droidspaces"
+        );
+    }
+
+    let mut phase = String::new();
+    let mut last_percent = u64::MAX;
+    let result = match runtime {
+        "chroot" => crate::setup::setup_chroot(files_directory, |event| {
+            setup_progress(&mut phase, &mut last_percent, event);
+        }),
+        "droidspaces" => crate::setup::setup_droidspaces(files_directory, |event| {
+            setup_progress(&mut phase, &mut last_percent, event);
+        }),
+        _ => crate::setup::setup_proot(files_directory, |event| {
+            setup_progress(&mut phase, &mut last_percent, event);
+        }),
+    };
+    if !phase.is_empty() {
+        eprintln!();
+    }
+    let result = result?;
+    println!("Rootfs: {}", result.rootfs.display());
+    for profile in &result.profiles {
+        if profile.created {
+            println!("Created profile: {}", profile.id);
+        } else {
+            println!("Profile already exists: {}", profile.id);
+        }
+    }
+    if let Some(first) = result.profiles.first() {
+        println!("Run: trierarch run {}", first.id);
+    }
     Ok(())
 }
 

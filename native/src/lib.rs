@@ -14,6 +14,7 @@ pub mod cli;
 pub mod rootfs;
 mod session;
 pub mod setup;
+mod setup_profiles;
 mod wayland_ime_provider;
 mod virgl;
 
